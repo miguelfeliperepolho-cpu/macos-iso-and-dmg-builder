@@ -1,1 +1,117 @@
-
+name: Reaproveitar ISO existente para pendrive offline
+on:
+  workflow_dispatch:
+    inputs:
+      source_run_id:
+        description: Execução que contém macOS-Tahoe-26.7.3-ISO
+        required: true
+        default: '46154977078'
+        type: string
+permissions:
+  contents: read
+  actions: read
+jobs:
+  converter:
+    runs-on: macos-15-intel
+    timeout-minutes: 90
+    steps:
+      - name: Obter a ISO existente do mesmo repositório
+        uses: actions/download-artifact@v5
+        with:
+          name: macOS-Tahoe-26.7.3-ISO
+          path: incoming
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.source_run_id }}
+      - name: Criar imagem GPT com ESP e instalador completo
+        env:
+          SOURCE_RUN_ID: ${{ inputs.source_run_id }}
+        run: |
+          python3 - <<'PY'
+          # Conversão preparada para GitHub-hosted macOS. Não executada nesta sessão.
+          from pathlib import Path
+          import os, sys, subprocess, plistlib, json, shutil, hashlib, re
+          if os.environ.get('RUNNER_OS')!='macOS' or os.environ.get('GITHUB_ACTIONS')!='true':
+              sys.exit('Execute somente no workflow preparado em um runner macOS descartável.')
+          workspace=Path(os.environ['GITHUB_WORKSPACE']).resolve()
+          incoming=workspace/'incoming'; output=workspace/'out';output.mkdir(exist_ok=True)
+          isos=list(incoming.rglob('*.iso'))
+          if len(isos)!=1:sys.exit('Esperada exatamente uma ISO no artefato de origem.')
+          iso=isos[0].resolve(); image=output/'MiniMac-Tahoe-26.7.3-USB.dmg'
+          if image.exists():sys.exit('A imagem de saída já existe; não sobrescrever.')
+          if shutil.disk_usage(output).free < 25*1024**3:sys.exit('Runner sem 25 GiB livres para a imagem. Não iniciar.')
+          def run(*args,plist=False):
+              print('+',*map(str,args),flush=True)
+              result=subprocess.run(list(map(str,args)),check=True,stdout=subprocess.PIPE if plist else None)
+              return plistlib.loads(result.stdout) if plist else result
+          
+          def attach(path,readonly=False):
+              args=['hdiutil','attach','-nobrowse','-plist']
+              if readonly:args.append('-readonly')
+              args.append(str(path));return run(*args,plist=True)
+          
+          def whole_disk(attachment):
+              candidates=[e['dev-entry'] for e in attachment['system-entities'] if re.fullmatch(r'/dev/disk[0-9]+',e.get('dev-entry',''))]
+              if len(set(candidates))!=1:raise RuntimeError('Não foi possível identificar o disco virtual anexado.')
+              return candidates[0]
+          
+          def apps_in(attachment):
+              return [p for e in attachment['system-entities'] if e.get('mount-point') for p in Path(e['mount-point']).glob('Install macOS*.app')]
+          
+          def verify_app(app):
+              tool=app/'Contents/Resources/createinstallmedia';payload=app/'Contents/SharedSupport/SharedSupport.dmg'
+              if not tool.is_file() or not payload.is_file() or payload.stat().st_size<5*1024**3:
+                  raise RuntimeError('Aplicativo completo com createinstallmedia e SharedSupport.dmg >= 5 GiB não encontrado. Não converter Recovery.')
+              return tool,payload
+          source_disk=None;target_disk=None
+          try:
+              source=attach(iso,True);source_disk=whole_disk(source)
+              apps=apps_in(source)
+              if len(apps)!=1:raise RuntimeError('A ISO não expôs exatamente um aplicativo completo. Inspeção manual necessária.')
+              tool,payload=verify_app(apps[0])
+              # Única mídia escrita: este arquivo novo e o volume virtual que ele expõe.
+              run('hdiutil','create','-size','22g','-layout','GPTSPUD','-fs','HFS+','-type','UDRW','-volname','MiniMacOffline',image)
+              attached=attach(image);target_disk=whole_disk(attached)
+              if target_disk=='/dev/disk0':raise RuntimeError('Proteção: nunca usar disk0.')
+              # Verifica a associação arquivo -> disco antes de permitir createinstallmedia.
+              mounted_images=run('hdiutil','info','-plist',plist=True).get('images',[])
+              matching=[i for i in mounted_images if i.get('image-path') and Path(i['image-path']).resolve()==image.resolve()]
+              if len(matching)!=1 or target_disk not in [e.get('dev-entry') for e in matching[0].get('system-entities',[])]:
+                  raise RuntimeError('Associação entre imagem nova e disco virtual não confirmada.')
+              layout=run('diskutil','list','-plist',target_disk,plist=True)
+              parts=layout['AllDisksAndPartitions'][0].get('Partitions',[])
+              if not any(p.get('Content')=='EFI' for p in parts):raise RuntimeError('Imagem sem ESP; parar em vez de formatar outro disco.')
+              hfs=[p for p in parts if p.get('Content')=='Apple_HFS']
+              if len(hfs)!=1:raise RuntimeError('Partição HFS+ única não encontrada na imagem nova.')
+              partition=hfs[0]['DeviceIdentifier']
+              info=run('diskutil','info','-plist',partition,plist=True)
+              mount=info.get('MountPoint')
+              if info.get('ParentWholeDisk')!=target_disk.removeprefix('/dev/') or not mount:
+                  raise RuntimeError('Volume não pertence à imagem criada.')
+              # O createinstallmedia apaga APENAS o volume virtual acima, dentro do .dmg.
+              run('sudo',tool,'--volume',mount,'--nointeraction')
+              info_after=run('diskutil','info','-plist',partition,plist=True)
+              app_after=list(Path(info_after['MountPoint']).glob('Install macOS*.app'))
+              if len(app_after)!=1:raise RuntimeError('Aplicativo ausente na mídia resultante.')
+              verify_app(app_after[0]);run('diskutil','verifyVolume',partition)
+              final_layout=run('diskutil','list','-plist',target_disk,plist=True)
+              metadata={'source_iso':iso.name,'source_bytes':iso.stat().st_size,'source_run':os.environ.get('SOURCE_RUN_ID'),'source_artifact':'macOS-Tahoe-26.7.3-ISO','created_image':image.name,'layout':final_layout,'note':'Sem EFI personalizada. Nenhum teste de boot físico. Versão 26.7.3 identificada pelo artefato de origem; verificar conteúdo quando disponível.'}
+              run('hdiutil','detach',target_disk);target_disk=None
+              if image.stat().st_size>=31457280000:raise RuntimeError('Imagem não cabe no pendrive observado de 31.457.280.000 bytes.')
+              h=hashlib.sha256()
+              with image.open('rb') as f:
+                  while b:=f.read(8*1024*1024):h.update(b)
+              metadata['sha256']=h.hexdigest();metadata['image_bytes']=image.stat().st_size
+              (output/'conversao.json').write_text(json.dumps(metadata,default=str,ensure_ascii=False,indent=2),encoding='utf-8')
+              (output/'SHA256.txt').write_text(h.hexdigest()+'  '+image.name+'\n',encoding='ascii')
+          finally:
+              for disk in [target_disk,source_disk]:
+                  if disk:subprocess.run(['hdiutil','detach',disk],check=False)
+          PY
+      - name: Publicar a DMG e seu SHA-256
+        uses: actions/upload-artifact@v5
+        with:
+          name: MiniMac-Tahoe-26.7.3-USB-DMG
+          path: out/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 5
